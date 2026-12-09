@@ -505,6 +505,66 @@ export default function App() {
     });
   };
 
+  // Handler: Save partial file verification progress (รอตรวจสอบไฟล์สัญญา)
+  const handleSavePartialVerification = (
+    consumerId: string,
+    updatedFiles: AttachedFile[],
+    reviewNotes: string,
+    reviewerName: string
+  ) => {
+    if (!activePermissions.canVerifyContract) {
+      handlePermissionDenied('ตรวจสอบและรับรองสัญญา');
+      return;
+    }
+
+    const verifiedCount = updatedFiles.filter((f) => f.isVerified).length;
+
+    setConsumers((prev) =>
+      prev.map((c) => {
+        if (c.id === consumerId) {
+          const updatedDetails: ContractDetails = {
+            ...c.contractDetails,
+            contractNumber:
+              c.contractDetails?.contractNumber || `PPA-PEA-${c.utilityCode}/0101`,
+            contractType:
+              c.contractDetails?.contractType &&
+              (CONTRACT_TYPES as readonly string[]).includes(c.contractDetails.contractType)
+                ? c.contractDetails.contractType
+                : 'สัญญาหลัก',
+            contractDate: c.contractDetails?.contractDate || '2026-01-15',
+            expireDate: c.contractDetails?.expireDate || '2031-01-31',
+            securityDeposit: c.contractDetails?.securityDeposit || 1000000,
+            signingAuthority:
+              c.contractDetails?.signingAuthority || c.signingAuthority || 'ผจก.',
+            reviewedBy: reviewerName,
+            reviewedAt: new Date().toLocaleString('th-TH'),
+            reviewNotes: reviewNotes || c.contractDetails?.reviewNotes,
+            files: updatedFiles,
+          };
+
+          return {
+            ...c,
+            contractDetails: updatedDetails,
+            contractStatus: 'pending_review' as ContractStatus,
+            attachedFilesCount: updatedFiles.length,
+            verifiedFilesCount: verifiedCount,
+            updatedAt: new Date().toLocaleString('th-TH'),
+          };
+        }
+        return c;
+      })
+    );
+
+    const target = consumers.find((c) => c.id === consumerId);
+
+    setToast({
+      id: `toast-${Date.now()}`,
+      title: 'บันทึกผลการตรวจสอบแล้ว',
+      message: `บันทึกความคืบหน้าของ ${target?.consumerName || target?.location.split(' ')[0] || ''} (ตรวจรับรองแล้ว ${verifiedCount}/${updatedFiles.length} ไฟล์)`,
+      type: 'info',
+    });
+  };
+
   // Handler: Return to home page (กดรูปสายฟ้า ให้กลับหน้าหลักทุกครั้ง)
   const handleGoHome = () => {
     setSelectedForVerification(null);
@@ -942,22 +1002,26 @@ export default function App() {
       />
 
       {/* หน้าตรวจสอบสัญญาซื้อขายไฟฟ้า (แบบแยก 2 ฝั่ง ซ้าย: รายละเอียดสัญญา / ขวา: หน้าสัญญาซื้อขายไฟฟ้า) */}
-      <ContractVerificationPage
-        consumer={selectedForVerification}
-        isOpen={Boolean(selectedForVerification)}
-        onClose={() => setSelectedForVerification(null)}
-        reviewerPosition={userPosition}
-        onConfirmVerification={handleConfirmVerification}
-        onRejectVerification={handleRejectVerification}
-        onOpenUploadModal={(consumer) => {
-          if (!activePermissions.canUploadFiles) {
-            handlePermissionDenied('อัพโหลดไฟล์สัญญา');
-            return;
-          }
-          setSelectedForVerification(null);
-          setSelectedForUpload(consumer);
-        }}
-      />
+      {selectedForVerification && (
+        <ContractVerificationPage
+          key={selectedForVerification.id}
+          consumer={selectedForVerification}
+          isOpen={true}
+          onClose={() => setSelectedForVerification(null)}
+          reviewerPosition={userPosition}
+          onConfirmVerification={handleConfirmVerification}
+          onSavePartialVerification={handleSavePartialVerification}
+          onRejectVerification={handleRejectVerification}
+          onOpenUploadModal={(consumer) => {
+            if (!activePermissions.canUploadFiles) {
+              handlePermissionDenied('อัพโหลดไฟล์สัญญา');
+              return;
+            }
+            setSelectedForVerification(null);
+            setSelectedForUpload(consumer);
+          }}
+        />
+      )}
 
       {/* ข้อ 1: โมดอลแสดงไฟล์สัญญาที่อัพโหลดทั้งหมด เมื่อคลิกชื่อผู้ใช้ไฟฟ้า เหมือน Tab เอกสารแนบ */}
       <ConsumerAttachmentsModal
