@@ -10,10 +10,11 @@ import {
   Clock,
   CheckCircle2,
   Lock,
+  FileSearch,
 } from 'lucide-react';
 import { UserRole, RoleDefinition } from '../types/permissions';
 
-export type MainNavTab = 'dashboard' | 'registry' | 'permissions';
+export type MainNavTab = 'dashboard' | 'registry' | 'prescreen' | 'permissions';
 
 interface SidebarProps {
   currentTab: MainNavTab;
@@ -58,8 +59,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
       badgeColor: 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 border-sky-200 dark:border-sky-800',
     },
     {
-      id: 'permissions' as MainNavTab,
+      id: 'prescreen' as MainNavTab,
       number: '3',
+      title: 'ผู้ช่วย Pre-screen เอกสารสัญญา',
+      shortTitle: 'Pre-screen เอกสารสัญญา',
+      description: 'คัดกรอง 5 ข้อ จุดบังคับ ลายเซ็น ค้ำประกัน และ POA',
+      icon: FileSearch,
+      badge: 'AI',
+      badgeColor: 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+    },
+    {
+      id: 'permissions' as MainNavTab,
+      number: '4',
       title: 'การกำหนดสิทธิ์',
       shortTitle: 'การกำหนดสิทธิ์ผู้ใช้',
       description: 'กำหนดสิทธิ์อัพโหลด แก้ไข ลบ ตรวจสอบ และดูรายละเอียด',
@@ -90,7 +101,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="text-[11px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider px-3 mb-2 flex items-center justify-between">
               <span>เมนูหลักระบบสัญญา</span>
               <span className="text-[10px] bg-sky-50 dark:bg-sky-950/50 text-sky-600 dark:text-sky-400 px-1.5 py-0.5 rounded border border-sky-100 dark:border-sky-800">
-                3 เมนู
+                4 เมนู
               </span>
             </div>
 

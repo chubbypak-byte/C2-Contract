@@ -10,6 +10,7 @@ import { AddConsumerModal } from './components/AddConsumerModal';
 import { ContractUploadModal } from './components/ContractUploadModal';
 import { ContractDetailDrawer } from './components/ContractDetailDrawer';
 import { ContractVerificationPage } from './components/ContractVerificationPage';
+import { ContractPreScreenView } from './components/ContractPreScreenView';
 import { ConsumerAttachmentsModal } from './components/ConsumerAttachmentsModal';
 import { NotificationDrawer } from './components/NotificationDrawer';
 import { Toast, ToastMessage } from './components/Toast';
@@ -907,7 +908,22 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 3: การกำหนดสิทธิ์ */}
+          {/* TAB 3: ผู้ช่วย Pre-screen เอกสารสัญญาซื้อขายไฟฟ้าเบื้องต้น */}
+          {currentNavTab === 'prescreen' && (
+            <ContractPreScreenView
+              consumers={consumers}
+              onNotify={(title, message, type = 'info') => {
+                setToast({
+                  id: `toast-prescreen-${Date.now()}`,
+                  title,
+                  message,
+                  type,
+                });
+              }}
+            />
+          )}
+
+          {/* TAB 4: การกำหนดสิทธิ์ */}
           {currentNavTab === 'permissions' && (
             <PermissionsManagement
               currentRole={currentRole}
