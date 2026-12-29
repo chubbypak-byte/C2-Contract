@@ -239,6 +239,9 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
 
   const linkedConsumer = consumers.find((c) => c.id === linkedConsumerId) || null;
   const totalUploadedCount = contractFiles.length + attachmentFiles.length;
+  const totalUploadedBytes =
+    contractFiles.reduce((sum, f) => sum + f.sizeBytes, 0) +
+    attachmentFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -432,9 +435,36 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
         }),
       });
 
-      const data = await response.json().catch(() => ({}));
+      const contentType = response.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+      const data = isJson ? await response.json().catch(() => ({})) : {};
+
       if (!response.ok) {
-        throw new Error(data?.error || 'ไม่สามารถดำเนินการตรวจสอบเอกสารได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง');
+        if (data?.error) {
+          throw new Error(data.error);
+        }
+        if (response.status === 413) {
+          throw new Error(
+            `ขนาดไฟล์รวมใหญ่เกินขีดจำกัดที่ระบบรองรับ (${formatBytes(totalUploadedBytes)}) กรุณาลดขนาดไฟล์ PDF หรือแยกตรวจสอบทีละชุด`
+          );
+        }
+        if (response.status === 404 || response.status === 405) {
+          throw new Error(
+            'หน้าเว็บนี้ยังไม่ได้เชื่อมต่อบริการตรวจสอบเอกสารหลังบ้าน (/api/prescreen) จึงไม่สามารถอัปโหลดไปตรวจได้ กรุณาเปิดใช้งานผ่านลิงก์ระบบหลักที่รองรับเซิร์ฟเวอร์เต็มรูปแบบ'
+          );
+        }
+        if (response.status === 502 || response.status === 503 || response.status === 504) {
+          throw new Error(
+            'การประมวลผลใช้เวลานานเกินกำหนดหรือบริการหลังบ้านไม่พร้อมชั่วคราว กรุณาลองลดขนาดไฟล์หรือกดตรวจสอบใหม่อีกครั้ง'
+          );
+        }
+        throw new Error('ไม่สามารถดำเนินการตรวจสอบเอกสารได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง');
+      }
+
+      if (!isJson) {
+        throw new Error(
+          'หน้าเว็บนี้ยังไม่ได้เชื่อมต่อบริการตรวจสอบเอกสารหลังบ้าน (/api/prescreen) กรุณาเปิดใช้งานผ่านลิงก์ระบบหลักที่รองรับเซิร์ฟเวอร์เต็มรูปแบบ'
+        );
       }
 
       if (!data?.report) {
@@ -471,7 +501,12 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
         nextReport.section1_status.status === 'ผ่านเบื้องต้น' ? 'success' : 'warning'
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'เกิดข้อผิดพลาดไม่ทราบสาเหตุ';
+      const msg =
+        err instanceof TypeError
+          ? 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ อาจเกิดจากขนาดไฟล์รวมใหญ่เกินไปหรืออินเทอร์เน็ตขาดหาย กรุณาลดขนาดไฟล์แล้วลองใหม่อีกครั้ง'
+          : err instanceof Error
+          ? err.message
+          : 'เกิดข้อผิดพลาดไม่ทราบสาเหตุ';
       setErrorMessage(msg);
       onNotify?.('ไม่สามารถตรวจสอบเอกสารได้', msg, 'alert');
     } finally {
@@ -1129,7 +1164,7 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {totalUploadedCount === 0
                 ? 'แนบไฟล์สัญญา (กลุ่ม A) และเอกสารประกอบ (กลุ่ม B) อย่างน้อย 1 ไฟล์เพื่อเริ่มตรวจสอบ'
-                : `พร้อมตรวจสอบทั้งหมด ${totalUploadedCount} ไฟล์ (สัญญา ${contractFiles.length} ไฟล์ · เอกสารแนบ ${attachmentFiles.length} ไฟล์)`}
+                : `พร้อมตรวจสอบทั้งหมด ${totalUploadedCount} ไฟล์ (สัญญา ${contractFiles.length} ไฟล์ · เอกสารแนบ ${attachmentFiles.length} ไฟล์ · รวม ${formatBytes(totalUploadedBytes)})`}
             </p>
             <button
               type="button"

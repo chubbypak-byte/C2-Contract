@@ -15,7 +15,9 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
 const ALLOWED_DOC_MIME_TYPES = new Set(['application/pdf']);
 const ALLOWED_TEXT_MIME_TYPES = new Set(['text/plain']);
 const MAX_FILES = 15;
-const MAX_BASE64_CHARS_PER_FILE = 20 * 1024 * 1024; // ~15MB binary
+const MAX_BASE64_CHARS_PER_FILE = 25 * 1024 * 1024; // ~18.75MB binary
+const INLINE_TOTAL_BASE64_THRESHOLD = 12 * 1024 * 1024; // Switch to Files API above ~9MB raw total
+const INLINE_FILE_BASE64_THRESHOLD = 8 * 1024 * 1024; // Switch to Files API if any single file exceeds ~6MB raw
 const MAX_TEXT_LENGTH = 100_000;
 
 const PRESCREEN_SYSTEM_INSTRUCTION = `คุณคือ "ระบบผู้ช่วย Pre-screen เอกสารสัญญาซื้อขายไฟฟ้าเบื้องต้น" สำหรับการไฟฟ้าส่วนภูมิภาค (กฟภ.)
@@ -569,7 +571,24 @@ const CONSUMER_TYPE_CLASS_MAP: Record<string, string> = {
 
 async function createServer() {
   const app = express();
-  app.use(express.json({ limit: '50mb' }));
+  app.use(express.json({ limit: '80mb' }));
+
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && typeof err === 'object') {
+      const e = err as { type?: string; status?: number };
+      if (e.type === 'entity.too.large' || e.status === 413) {
+        res.status(413).json({
+          error: 'ขนาดไฟล์รวมใหญ่เกินขีดจำกัดที่ระบบรองรับ กรุณาลดขนาดไฟล์ PDF หรือแยกตรวจสอบทีละชุด',
+        });
+        return;
+      }
+      if (err instanceof SyntaxError && e.status === 400) {
+        res.status(400).json({ error: 'รูปแบบข้อมูลคำขอไม่ถูกต้อง กรุณาลองอัปโหลดใหม่อีกครั้ง' });
+        return;
+      }
+    }
+    next(err);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
@@ -631,14 +650,26 @@ async function createServer() {
         return;
       }
 
-      const inputBlocks: Array<
+      type InputBlock =
         | { type: 'text'; text: string }
-        | { type: 'image'; mime_type: string; data: string }
-        | { type: 'document'; mime_type: string; data: string }
-      > = [];
+        | { type: 'image'; mime_type: string; data?: string; uri?: string }
+        | { type: 'document'; mime_type: string; data?: string; uri?: string };
 
+      const inputBlocks: InputBlock[] = [];
       const contractFilesSummary: string[] = [];
       const attachmentFilesSummary: string[] = [];
+
+      const validatedMediaFiles: Array<{
+        name: string;
+        mimeType: string;
+        fileGroup: 'contract' | 'attachment';
+        attachmentType: string;
+        groupTag: string;
+        base64Data: string;
+        isImage: boolean;
+      }> = [];
+
+      let totalBase64Chars = 0;
 
       for (let i = 0; i < rawFiles.length; i++) {
         const f = rawFiles[i];
@@ -678,7 +709,7 @@ async function createServer() {
 
         const base64Data = typeof f.base64Data === 'string' ? f.base64Data.trim() : '';
         if (!base64Data || base64Data.length > MAX_BASE64_CHARS_PER_FILE) {
-          res.status(400).json({ error: `ไฟล์ "${name}" ไม่มีข้อมูลหรือมีขนาดใหญ่เกิน 15 MB` });
+          res.status(413).json({ error: `ไฟล์ "${name}" ไม่มีข้อมูลหรือมีขนาดใหญ่เกิน 18 MB` });
           return;
         }
         if (!/^[A-Za-z0-9+/=\s]+$/.test(base64Data)) {
@@ -686,25 +717,16 @@ async function createServer() {
           return;
         }
 
-        if (ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
-          inputBlocks.push({
-            type: 'text',
-            text: `${groupTag} (${mimeType})`,
-          });
-          inputBlocks.push({
-            type: 'image',
-            mime_type: mimeType,
-            data: base64Data,
-          });
-        } else if (ALLOWED_DOC_MIME_TYPES.has(mimeType)) {
-          inputBlocks.push({
-            type: 'text',
-            text: `${groupTag} (PDF)`,
-          });
-          inputBlocks.push({
-            type: 'document',
-            mime_type: mimeType,
-            data: base64Data,
+        if (ALLOWED_IMAGE_MIME_TYPES.has(mimeType) || ALLOWED_DOC_MIME_TYPES.has(mimeType)) {
+          totalBase64Chars += base64Data.length;
+          validatedMediaFiles.push({
+            name,
+            mimeType,
+            fileGroup,
+            attachmentType,
+            groupTag,
+            base64Data,
+            isImage: ALLOWED_IMAGE_MIME_TYPES.has(mimeType),
           });
         } else {
           res.status(400).json({
@@ -714,97 +736,162 @@ async function createServer() {
         }
       }
 
-      const promptHeader = [
-        'กรุณาดำเนินการ Pre-screen ตามโครงสร้างแบบฟอร์มสัญญาซื้อขายไฟฟ้า (ผู้ใช้ไฟฟ้าประเภทที่ 3, 4, 5) ฉบับจริง 9 หน้าของ กฟภ. โดยตรวจเทียบทุกเงื่อนไขแบบข้ามเอกสาร (Cross-check) ระหว่าง [กลุ่ม A: ไฟล์สัญญาซื้อขายไฟฟ้าที่รอลงนาม] กับ [กลุ่ม B: เอกสารแนบประกอบสัญญา] รวมถึงการตรวจอากรแสตมป์ในหนังสือมอบอำนาจ (10/30 บาท) และส่งออก JSON ให้ครบทุกส่วน (technicalSpecs, formPageBreakdown, crossCheckMatrix, section3_checks, stampDutyCheck, section4_officerReviewList, section5_feedbackMessage)',
-        '',
-        'ข้อมูลบริบทที่เจ้าหน้าที่เลือกประกอบการคัดกรอง:',
-        `- ประเภทผู้ใช้ไฟฟ้าตามแบบสัญญา: ${CONSUMER_TYPE_CLASS_MAP[consumerTypeClass]}`,
-        `- ประเภทผู้ขอใช้ไฟฟ้าที่ระบุ: ${APPLICANT_LABEL_MAP[applicantCategory]}`,
-        `- ลักษณะงาน/คำร้อง: ${WORK_TYPE_LABEL_MAP[requestWorkType]}`,
-        `- สถานะการมอบอำนาจที่ระบุ: ${POA_LABEL_MAP[poaSelection]}`,
-        contractFilesSummary.length > 0
-          ? `- กลุ่ม A ไฟล์สัญญาที่รอลงนาม (${contractFilesSummary.length} ไฟล์):\n${contractFilesSummary.join('\n')}`
-          : '- กลุ่ม A ไฟล์สัญญาที่รอลงนาม: ไม่มีไฟล์แนบ (ตรวจจากข้อความกลุ่ม A ถ้ามี)',
-        attachmentFilesSummary.length > 0
-          ? `- กลุ่ม B เอกสารแนบประกอบสัญญา (${attachmentFilesSummary.length} ไฟล์):\n${attachmentFilesSummary.join('\n')}`
-          : '- กลุ่ม B เอกสารแนบประกอบสัญญา: ไม่มีไฟล์แนบ (ตรวจจากข้อความกลุ่ม B ถ้ามี)',
-      ];
-
-      if (consumerReference) {
-        promptHeader.push(
-          '',
-          '=== [ข้อมูลสัญญาซื้อขายไฟฟ้าฉบับเก่าที่ดึงมาจากระบบเพื่อเปรียบเทียบเพิ่มเติม] ===',
-          '(กรุณาเปรียบเทียบสัญญาฉบับใหม่ที่รอลงนามกับสัญญาฉบับเก่านี้เพิ่มเติมด้วย เช่น ชื่อผู้ใช้ไฟ/ผู้โอน สถานที่ใช้ไฟฟ้า CA เลขที่สัญญาเดิม แรงดัน ขนาดหม้อแปลง วงเงินค้ำประกัน และกรอบอำนาจลงนาม แต่ห้ามนำไปเติมแทนข้อความที่ขาดหายในไฟล์สัญญาฉบับใหม่)',
-          consumerReference
-        );
-      }
-
-      if (contractText) {
-        promptHeader.push(
-          '',
-          '=== [กลุ่ม A: ข้อความจากไฟล์สัญญาซื้อขายไฟฟ้าที่รอลงนาม] ===',
-          contractText
-        );
-      }
-
-      if (attachmentText) {
-        promptHeader.push(
-          '',
-          '=== [กลุ่ม B: ข้อความจากเอกสารแนบประกอบสัญญา] ===',
-          attachmentText
-        );
-      }
-
-      if (legacyDocumentText) {
-        promptHeader.push(
-          '',
-          '=== ข้อความเพิ่มเติมที่แนบมา ===',
-          legacyDocumentText
-        );
-      }
-
-      inputBlocks.push({
-        type: 'text',
-        text: promptHeader.join('\n'),
-      });
-
       const ai = getGeminiClient();
-      const interaction = await callWithRetry(() =>
-        ai.interactions.create({
-          model: 'gemini-4-hydrogen',
-          system_instruction: PRESCREEN_SYSTEM_INSTRUCTION,
-          input: inputBlocks,
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: PRESCREEN_RESPONSE_SCHEMA,
-          },
-        })
-      );
+      const useFilesApi =
+        totalBase64Chars > INLINE_TOTAL_BASE64_THRESHOLD ||
+        validatedMediaFiles.some((f) => f.base64Data.length > INLINE_FILE_BASE64_THRESHOLD);
 
-      const rawOutput = interaction.output_text?.trim();
-      if (!rawOutput) {
-        res.status(502).json({
-          error: 'ระบบไม่สามารถประมวลผลเอกสารได้สมบูรณ์ในขณะนี้ กรุณากดเริ่มตรวจสอบใหม่อีกครั้ง',
-        });
-        return;
-      }
+      const uploadedTempFileNames: string[] = [];
 
-      let parsedReport: unknown;
       try {
-        parsedReport = JSON.parse(rawOutput);
-      } catch {
-        res.status(502).json({
-          error: 'ระบบไม่สามารถจัดทำโครงสร้างรายงานผลการตรวจสอบได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง',
-        });
-        return;
-      }
+        for (const f of validatedMediaFiles) {
+          inputBlocks.push({
+            type: 'text',
+            text: `${f.groupTag} (${f.isImage ? f.mimeType : 'PDF'})`,
+          });
 
-      res.json({
-        report: parsedReport,
-        checkedAt: new Date().toLocaleString('th-TH'),
-      });
+          if (useFilesApi) {
+            const buffer = Buffer.from(f.base64Data, 'base64');
+            const blob = new Blob([buffer], { type: f.mimeType });
+            const uploaded = await callWithRetry(() =>
+              ai.files.upload({
+                file: blob,
+                config: {
+                  mimeType: f.mimeType,
+                  displayName: f.name,
+                },
+              })
+            );
+
+            const uploadedName = uploaded.name;
+            if (uploadedName) {
+              uploadedTempFileNames.push(uploadedName);
+            }
+
+            let activeFile = uploaded;
+            if (uploadedName && activeFile.state === 'PROCESSING') {
+              for (let poll = 0; poll < 20; poll++) {
+                await new Promise((resolve) => setTimeout(resolve, 1500));
+                activeFile = await ai.files.get({ name: uploadedName });
+                if (activeFile.state !== 'PROCESSING') break;
+              }
+            }
+
+            if (activeFile.state === 'FAILED' || !activeFile.uri) {
+              throw new Error(`FILE_UPLOAD_FAILED:${f.name}`);
+            }
+
+            inputBlocks.push({
+              type: f.isImage ? 'image' : 'document',
+              mime_type: f.mimeType,
+              uri: activeFile.uri,
+            });
+          } else {
+            inputBlocks.push({
+              type: f.isImage ? 'image' : 'document',
+              mime_type: f.mimeType,
+              data: f.base64Data,
+            });
+          }
+        }
+
+        const promptHeader = [
+          'กรุณาดำเนินการ Pre-screen ตามโครงสร้างแบบฟอร์มสัญญาซื้อขายไฟฟ้าหลักของ กฟภ. ทั้ง 2 ประเภท (ผู้ใช้ไฟฟ้าประเภทที่ 3, 4, 5 ฉบับ 9 หน้า รหัส ศฟ.9-ป.61 หรือ ผู้ใช้ไฟฟ้าประเภทที่ 1, 2 ฉบับ 6 หน้า) โดยจำแนกแบบฟอร์มจากไฟล์สัญญาที่แนบมาโดยอัตโนมัติ และตรวจเทียบทุกเงื่อนไขแบบข้ามเอกสาร (Cross-check) ระหว่าง [กลุ่ม A: ไฟล์สัญญาซื้อขายไฟฟ้าที่รอลงนาม] กับ [กลุ่ม B: เอกสารแนบประกอบสัญญา] รวมถึงการตรวจอากรแสตมป์ในหนังสือมอบอำนาจ (10/30 บาท) และส่งออก JSON ให้ครบทุกส่วน (technicalSpecs, formPageBreakdown, crossCheckMatrix, section3_checks, stampDutyCheck, section4_officerReviewList, section5_feedbackMessage)',
+          '',
+          'ข้อมูลบริบทที่เจ้าหน้าที่เลือกประกอบการคัดกรอง:',
+          `- ประเภทผู้ใช้ไฟฟ้าตามแบบสัญญา: ${CONSUMER_TYPE_CLASS_MAP[consumerTypeClass]}`,
+          `- ประเภทผู้ขอใช้ไฟฟ้าที่ระบุ: ${APPLICANT_LABEL_MAP[applicantCategory]}`,
+          `- ลักษณะงาน/คำร้อง: ${WORK_TYPE_LABEL_MAP[requestWorkType]}`,
+          `- สถานะการมอบอำนาจที่ระบุ: ${POA_LABEL_MAP[poaSelection]}`,
+          contractFilesSummary.length > 0
+            ? `- กลุ่ม A ไฟล์สัญญาที่รอลงนาม (${contractFilesSummary.length} ไฟล์):\n${contractFilesSummary.join('\n')}`
+            : '- กลุ่ม A ไฟล์สัญญาที่รอลงนาม: ไม่มีไฟล์แนบ (ตรวจจากข้อความกลุ่ม A ถ้ามี)',
+          attachmentFilesSummary.length > 0
+            ? `- กลุ่ม B เอกสารแนบประกอบสัญญา (${attachmentFilesSummary.length} ไฟล์):\n${attachmentFilesSummary.join('\n')}`
+            : '- กลุ่ม B เอกสารแนบประกอบสัญญา: ไม่มีไฟล์แนบ (ตรวจจากข้อความกลุ่ม B ถ้ามี)',
+        ];
+
+        if (consumerReference) {
+          promptHeader.push(
+            '',
+            '=== [ข้อมูลสัญญาซื้อขายไฟฟ้าฉบับเก่าที่ดึงมาจากระบบเพื่อเปรียบเทียบเพิ่มเติม] ===',
+            '(กรุณาเปรียบเทียบสัญญาฉบับใหม่ที่รอลงนามกับสัญญาฉบับเก่านี้เพิ่มเติมด้วย เช่น ชื่อผู้ใช้ไฟ/ผู้โอน สถานที่ใช้ไฟฟ้า CA เลขที่สัญญาเดิม แรงดัน ขนาดหม้อแปลง วงเงินค้ำประกัน และกรอบอำนาจลงนาม แต่ห้ามนำไปเติมแทนข้อความที่ขาดหายในไฟล์สัญญาฉบับใหม่)',
+            consumerReference
+          );
+        }
+
+        if (contractText) {
+          promptHeader.push(
+            '',
+            '=== [กลุ่ม A: ข้อความจากไฟล์สัญญาซื้อขายไฟฟ้าที่รอลงนาม] ===',
+            contractText
+          );
+        }
+
+        if (attachmentText) {
+          promptHeader.push(
+            '',
+            '=== [กลุ่ม B: ข้อความจากเอกสารแนบประกอบสัญญา] ===',
+            attachmentText
+          );
+        }
+
+        if (legacyDocumentText) {
+          promptHeader.push(
+            '',
+            '=== ข้อความเพิ่มเติมที่แนบมา ===',
+            legacyDocumentText
+          );
+        }
+
+        inputBlocks.push({
+          type: 'text',
+          text: promptHeader.join('\n'),
+        });
+
+        const interaction = await callWithRetry(() =>
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            system_instruction: PRESCREEN_SYSTEM_INSTRUCTION,
+            input: inputBlocks,
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: PRESCREEN_RESPONSE_SCHEMA,
+            },
+          })
+        );
+
+        const rawOutput = interaction.output_text?.trim();
+        if (!rawOutput) {
+          res.status(502).json({
+            error: 'ระบบไม่สามารถประมวลผลเอกสารได้สมบูรณ์ในขณะนี้ กรุณากดเริ่มตรวจสอบใหม่อีกครั้ง',
+          });
+          return;
+        }
+
+        let parsedReport: unknown;
+        try {
+          parsedReport = JSON.parse(rawOutput);
+        } catch {
+          res.status(502).json({
+            error: 'ระบบไม่สามารถจัดทำโครงสร้างรายงานผลการตรวจสอบได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง',
+          });
+          return;
+        }
+
+        res.json({
+          report: parsedReport,
+          checkedAt: new Date().toLocaleString('th-TH'),
+        });
+      } finally {
+        if (uploadedTempFileNames.length > 0) {
+          await Promise.allSettled(
+            uploadedTempFileNames.map((fileName) => ai.files.delete({ name: fileName }))
+          );
+        }
+      }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       const status =
@@ -812,9 +899,24 @@ async function createServer() {
           ? Number((err as { status?: unknown }).status)
           : undefined;
 
+      if (message.startsWith('FILE_UPLOAD_FAILED:')) {
+        const failedName = message.slice('FILE_UPLOAD_FAILED:'.length);
+        res.status(400).json({
+          error: `ไม่สามารถอ่านไฟล์ "${failedName}" ได้ กรุณาตรวจสอบว่าไฟล์ไม่เสียหาย ไม่ติดรหัสผ่าน หรือบันทึกเป็น PDF ใหม่อีกครั้ง`,
+        });
+        return;
+      }
+
       if (message === 'MISSING_API_KEY' || status === 401 || status === 403 || message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
         res.status(503).json({
           error: 'ขณะนี้บริการตรวจสอบเอกสารอัตโนมัติยังไม่พร้อมให้บริการชั่วคราว กรุณาติดต่อผู้ดูแลระบบ',
+        });
+        return;
+      }
+
+      if (status === 413 || /payload too large|request size|exceeds.*limit|too large/i.test(message)) {
+        res.status(413).json({
+          error: 'ขนาดไฟล์รวมใหญ่เกินขีดจำกัดที่ระบบรองรับ กรุณาลดขนาดไฟล์ PDF (บีบอัดหรือแยกไฟล์) แล้วลองใหม่อีกครั้ง',
         });
         return;
       }
