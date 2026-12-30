@@ -11,7 +11,6 @@ export const ATTACHMENT_TYPE_OPTIONS: readonly string[] = [
   'หลักประกันการใช้ไฟฟ้า (LG ธนาคาร / ใบเสร็จเงินสด / พันธบัตร)',
   'ประกาศ กฟภ. การเรียกเก็บเงินกรณีละเมิดการใช้ไฟฟ้า',
   'ข้อบังคับ / หนังสือรับรองผู้จัดการ / มติที่ประชุมอาคารชุด',
-  'สำเนาสัญญาซื้อขายไฟฟ้าฉบับเก่า',
   'เอกสารประกอบอื่นๆ',
 ];
 
@@ -114,7 +113,7 @@ export function formatPreScreenReportAsText(report: PreScreenReport): string {
   );
 
   lines.push(
-    `- ข้อ 5 (หนังสือมอบอำนาจ อำนาจลงนาม และจุดตรวจต้นฉบับ): ฝั่งผู้ขอใช้ไฟฟ้า: ${section3_checks.item5_poaAuthorityAndOriginalChecks.applicantPoaDetails} | ฝั่ง กฟภ.: ${section3_checks.item5_poaAuthorityAndOriginalChecks.peaAuthorityDetails}`
+    `- ข้อ 5 (หนังสือมอบอำนาจ และจุดตรวจต้นฉบับ): ฝั่งผู้ขอใช้ไฟฟ้า: ${section3_checks.item5_poaAuthorityAndOriginalChecks.applicantPoaDetails}`
   );
   if (section3_checks.item5_poaAuthorityAndOriginalChecks.originalChecksRequired.length > 0) {
     lines.push(

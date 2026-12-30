@@ -19,7 +19,6 @@ import {
   Loader2,
   Info,
   Clock,
-  Building2,
   FileWarning,
   Send,
   GitCompareArrows,
@@ -30,7 +29,7 @@ import {
   BookOpen,
   X,
   Layers,
-  Search,
+  Eye,
 } from 'lucide-react';
 import { ElectricityConsumer } from '../types/contract';
 import {
@@ -46,6 +45,7 @@ import {
   ATTACHMENT_TYPE_OPTIONS,
   formatPreScreenReportAsText,
 } from '../utils/prescreenFormatter';
+import { PdfCanvasViewer, PdfAnnotationItem } from './PdfCanvasViewer';
 
 interface BlankContractTemplate {
   id: string;
@@ -80,7 +80,7 @@ const PEA_CONTRACT_TEMPLATES: readonly BlankContractTemplate[] = [
       },
       {
         page: 'หน้า 1 · ข้อ 1.1',
-        points: 'กิโลวัตต์, เครื่องวัด (แอมป์/เฟส), ขนาดหม้อแปลงรวม (เควีเอ.), แรงดัน (โวลต์), ประเภทอัตรา, ประเภท (3/4/5), ประเภทกิจการ และที่อยู่ "ณ บ้านเลขที่ ..." ตรงกับเอกสารแนบ',
+        points: 'กิโลวัตต์, เครื่องวัด (แอมป์/เฟส), ขนาดหม้อแปลงรวม (เควีเอ.), แรงดัน (โวลต์), ประเภทอัตรา (ใส่ "-" ได้หากประเภทระบุว่า "ไฟสำรอง"), ประเภท (3/4/5 หรือไฟสำรอง), ประเภทกิจการ และที่อยู่ "ณ บ้านเลขที่ ..." ตรงกับเอกสารแนบ',
       },
       {
         page: 'หน้า 2–7 · ข้อ 1.5–9.3',
@@ -92,7 +92,7 @@ const PEA_CONTRACT_TEMPLATES: readonly BlankContractTemplate[] = [
       },
       {
         page: 'หน้า 9 · ข้อ 14 & หน้าลงนาม (ศฟ.9-ป.61)',
-        points: 'ลงชื่อ ชื่อในวงเล็บ ตำแหน่ง พยานทั้งสองฝั่ง ตราประทับนิติบุคคล (ถ้ามี) และเทียบกรอบอำนาจลงนาม กฟภ. (เช่น 84/2566)',
+        points: 'ลงชื่อ ชื่อในวงเล็บ ตำแหน่ง พยานทั้งสองฝั่ง และตราประทับนิติบุคคล (ถ้ามี)',
       },
     ],
   },
@@ -204,15 +204,11 @@ function renderUnderlinedErrorText(
 }
 
 export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
-  consumers,
   onNotify,
 }) => {
   const [applicantCategory, setApplicantCategory] = useState<ApplicantCategory>('auto');
   const [requestWorkType, setRequestWorkType] = useState<RequestWorkType>('new_contract');
   const [poaSelection, setPoaSelection] = useState<PoaSelection>('auto');
-  const [linkedConsumerId, setLinkedConsumerId] = useState<string>('');
-  const [oldContractQuery, setOldContractQuery] = useState<string>('');
-  const [isOldContractDropdownOpen, setIsOldContractDropdownOpen] = useState<boolean>(false);
 
   // แยก 2 กลุ่มไฟล์จริงชัดเจน: (A) ไฟล์สัญญาที่รอลงนาม vs (B) ไฟล์เอกสารแนบประกอบสัญญา
   const [contractFiles, setContractFiles] = useState<PreScreenUploadedFile[]>([]);
@@ -225,60 +221,101 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
   const [activeBlankFormId, setActiveBlankFormId] = useState<string>(PEA_CONTRACT_TEMPLATES[0].id);
 
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const [readingGroup, setReadingGroup] = useState<PreScreenFileGroup | null>(null);
+  const [analysisStage, setAnalysisStage] = useState<'sending' | 'uploading' | 'processing' | 'analyzing' | 'generating'>('sending');
+  const [analysisStatusText, setAnalysisStatusText] = useState<string>('');
+  const [analysisOutputChars, setAnalysisOutputChars] = useState<number>(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [report, setReport] = useState<PreScreenReport | null>(null);
   const [checkedAt, setCheckedAt] = useState<string>('');
-  const [reportViewMode, setReportViewMode] = useState<'cards' | 'text'>('cards');
+  const [reportViewMode, setReportViewMode] = useState<'visual' | 'cards'>('visual');
+  const [expandedPageIndex, setExpandedPageIndex] = useState<number | null>(null);
+  const [previewFileState, setPreviewFileState] = useState<{
+    file: PreScreenUploadedFile;
+    url: string;
+    pageNumber?: number;
+  } | null>(null);
   const [copiedKey, setCopiedKey] = useState<'all' | 'feedback' | null>(null);
   const [history, setHistory] = useState<PreScreenHistoryItem[]>([]);
 
   const contractInputRef = useRef<HTMLInputElement | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
-  const oldContractPickerRef = useRef<HTMLDivElement | null>(null);
   const reportSectionRef = useRef<HTMLDivElement | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const previewBlobUrlRef = useRef<string | null>(null);
 
-  const linkedConsumer = consumers.find((c) => c.id === linkedConsumerId) || null;
   const totalUploadedCount = contractFiles.length + attachmentFiles.length;
   const totalUploadedBytes =
     contractFiles.reduce((sum, f) => sum + f.sizeBytes, 0) +
     attachmentFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
 
   useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (
-        oldContractPickerRef.current &&
-        !oldContractPickerRef.current.contains(event.target as Node)
-      ) {
-        setIsOldContractDropdownOpen(false);
+    if (!isAnalyzing) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isAnalyzing]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      if (previewBlobUrlRef.current) {
+        URL.revokeObjectURL(previewBlobUrlRef.current);
+        previewBlobUrlRef.current = null;
       }
     };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const filteredOldConsumers = useMemo(() => {
-    const tokens = oldContractQuery
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
-    if (tokens.length === 0) {
-      return consumers;
+  const closeFilePreview = () => {
+    if (previewBlobUrlRef.current) {
+      URL.revokeObjectURL(previewBlobUrlRef.current);
+      previewBlobUrlRef.current = null;
     }
-    return consumers.filter((c) => {
-      const searchable = [
-        c.consumerName || '',
-        c.accountNumber || '',
-        c.contractDetails?.contractNumber || '',
-        c.location || '',
-        c.utility || '',
-        c.utilityCode || '',
-      ]
-        .join(' ')
-        .toLowerCase();
-      return tokens.every((token) => searchable.includes(token));
-    });
-  }, [consumers, oldContractQuery]);
+    setPreviewFileState(null);
+  };
+
+  const openFilePreview = (file: PreScreenUploadedFile, pageNumber?: number) => {
+    try {
+      if (previewBlobUrlRef.current) {
+        URL.revokeObjectURL(previewBlobUrlRef.current);
+        previewBlobUrlRef.current = null;
+      }
+      if (file.mimeType.startsWith('image/')) {
+        const binary = atob(file.base64Data);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const blob = new Blob([bytes], { type: file.mimeType });
+        const url = URL.createObjectURL(blob);
+        previewBlobUrlRef.current = url;
+        setPreviewFileState({ file, url, pageNumber });
+      } else {
+        // PDF/text rendered directly without iframe blob URL (works inside sandboxed iframes)
+        setPreviewFileState({ file, url: '', pageNumber });
+      }
+    } catch {
+      onNotify?.('ไม่สามารถเปิดดูไฟล์ได้', 'กรุณาตรวจสอบไฟล์ที่อัปโหลดอีกครั้ง', 'warning');
+    }
+  };
+
+  const extractPageNumber = (text: string): number | undefined => {
+    const match = text.match(/หน้า\s*(\d+)/);
+    return match ? Number(match[1]) : undefined;
+  };
+
+  const extractPageRange = (text: string): { start: number; end: number } | undefined => {
+    const rangeMatch = text.match(/หน้า\s*(\d+)\s*[–\-~]\s*(\d+)/);
+    if (rangeMatch) {
+      return { start: Number(rangeMatch[1]), end: Number(rangeMatch[2]) };
+    }
+    return undefined;
+  };
 
   const handleFilesSelected = async (
     fileListObj: FileList | null,
@@ -297,31 +334,47 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
     const validToAdd: PreScreenUploadedFile[] = [];
     const rejectedMessages: string[] = [];
 
-    for (const file of incoming.slice(0, remainingSlots)) {
-      const mimeType = file.type.toLowerCase();
-      if (!ACCEPTED_MIME_TYPES.has(mimeType)) {
-        rejectedMessages.push(`${file.name} (รองรับเฉพาะไฟล์ PDF, JPG, PNG, WEBP)`);
-        continue;
-      }
-      if (file.size > MAX_FILE_SIZE_BYTES) {
-        rejectedMessages.push(`${file.name} (ขนาดเกิน 15 MB)`);
-        continue;
-      }
+    const inferMimeType = (file: File): string => {
+      const direct = file.type.toLowerCase();
+      if (direct) return direct;
+      const lowerName = file.name.toLowerCase();
+      if (lowerName.endsWith('.pdf')) return 'application/pdf';
+      if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+      if (lowerName.endsWith('.png')) return 'image/png';
+      if (lowerName.endsWith('.webp')) return 'image/webp';
+      return '';
+    };
 
-      try {
-        const base64Data = await readFileAsBase64(file);
-        validToAdd.push({
-          id: `psf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          name: file.name,
-          mimeType,
-          sizeBytes: file.size,
-          base64Data,
-          fileGroup,
-          attachmentType: fileGroup === 'attachment' ? ATTACHMENT_TYPE_OPTIONS[0] : undefined,
-        });
-      } catch (err) {
-        rejectedMessages.push(err instanceof Error ? err.message : `${file.name} อ่านไฟล์ไม่สำเร็จ`);
+    setReadingGroup(fileGroup);
+    try {
+      for (const file of incoming.slice(0, remainingSlots)) {
+        const mimeType = inferMimeType(file);
+        if (!ACCEPTED_MIME_TYPES.has(mimeType)) {
+          rejectedMessages.push(`${file.name} (รองรับเฉพาะไฟล์ PDF, JPG, PNG, WEBP)`);
+          continue;
+        }
+        if (file.size > MAX_FILE_SIZE_BYTES) {
+          rejectedMessages.push(`${file.name} (ขนาดเกิน 15 MB)`);
+          continue;
+        }
+
+        try {
+          const base64Data = await readFileAsBase64(file);
+          validToAdd.push({
+            id: `psf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name: file.name,
+            mimeType,
+            sizeBytes: file.size,
+            base64Data,
+            fileGroup,
+            attachmentType: fileGroup === 'attachment' ? ATTACHMENT_TYPE_OPTIONS[0] : undefined,
+          });
+        } catch (err) {
+          rejectedMessages.push(err instanceof Error ? err.message : `${file.name} อ่านไฟล์ไม่สำเร็จ`);
+        }
       }
+    } finally {
+      setReadingGroup(null);
     }
 
     if (incoming.length > remainingSlots) {
@@ -359,9 +412,6 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
     setApplicantCategory('auto');
     setRequestWorkType('new_contract');
     setPoaSelection('auto');
-    setLinkedConsumerId('');
-    setOldContractQuery('');
-    setIsOldContractDropdownOpen(false);
     setContractFiles([]);
     setAttachmentFiles([]);
     setErrorMessage('');
@@ -379,7 +429,15 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
       return;
     }
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setIsAnalyzing(true);
+    setAnalysisStage('sending');
+    setAnalysisStatusText(`กำลังส่งไฟล์ (${formatBytes(totalUploadedBytes)}) เข้าสู่ระบบตรวจสอบ...`);
+    setAnalysisOutputChars(0);
+    setElapsedSeconds(0);
     setErrorMessage('');
     setMatrixFilter('all');
     setTimeout(() => {
@@ -387,59 +445,37 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
     }, 80);
 
     try {
-      const consumerReference = linkedConsumer
-        ? [
-            `เลขที่สัญญาซื้อขายไฟฟ้าฉบับเก่า: ${linkedConsumer.contractDetails?.contractNumber || '-'}`,
-            `ประเภทสัญญาฉบับเก่า: ${linkedConsumer.contractDetails?.contractType || '-'}`,
-            `วันที่ลงนามสัญญาฉบับเก่า: ${linkedConsumer.contractDetails?.contractDate || '-'}`,
-            `การไฟฟ้าสังกัด (สัญญาฉบับเก่า): ${linkedConsumer.utility} (${linkedConsumer.utilityCode})`,
-            `หมายเลขผู้ใช้ไฟฟ้า (CA): ${linkedConsumer.accountNumber}`,
-            `ชื่อผู้ใช้ไฟฟ้าตามสัญญาฉบับเก่า: ${linkedConsumer.consumerName || '-'}`,
-            `สถานที่ใช้ไฟฟ้าตามสัญญาฉบับเก่า: ${linkedConsumer.location}`,
-            `ระดับแรงดันตามสัญญาฉบับเก่า: ${linkedConsumer.voltageLevel}`,
-            `ขนาดหม้อแปลงตามสัญญาฉบับเก่า: ${linkedConsumer.transformerSize}`,
-            `อำนาจลงนาม กฟภ. ตามสัญญาฉบับเก่า: ${linkedConsumer.signingAuthority || linkedConsumer.contractDetails?.signingAuthority || '-'}`,
-            `วงเงินค้ำประกันตามสัญญาฉบับเก่า: ${
-              linkedConsumer.contractDetails?.securityDeposit
-                ? `${linkedConsumer.contractDetails.securityDeposit.toLocaleString('th-TH')} บาท`
-                : '-'
-            }`,
-            linkedConsumer.contractDetails?.files && linkedConsumer.contractDetails.files.length > 0
-              ? `ไฟล์สัญญาฉบับเก่าที่จัดเก็บในระบบ: ${linkedConsumer.contractDetails.files
-                  .map((f) => `${f.fileCategory} (${f.fileName})`)
-                  .join(', ')}`
-              : 'ไฟล์สัญญาฉบับเก่าที่จัดเก็บในระบบ: ยังไม่มีไฟล์แนบในระบบ',
-          ].join('\n')
-        : '';
+      const { optimizeFilesForPreScreen } = await import('../utils/pdfOptimizer');
+      const combinedFiles = await optimizeFilesForPreScreen(
+        [...contractFiles, ...attachmentFiles],
+        ATTACHMENT_TYPE_OPTIONS[0],
+        (msg) => setAnalysisStatusText(msg),
+        controller.signal
+      );
 
-      const combinedFiles = [...contractFiles, ...attachmentFiles].map((f) => ({
-        name: f.name,
-        mimeType: f.mimeType,
-        base64Data: f.base64Data,
-        fileGroup: f.fileGroup,
-        attachmentType:
-          f.attachmentType && f.attachmentType !== ATTACHMENT_TYPE_OPTIONS[0]
-            ? f.attachmentType
-            : undefined,
-      }));
+      setAnalysisStatusText('กำลังส่งไฟล์เข้าสู่ระบบตรวจสอบ...');
 
       const response = await fetch('/api/prescreen', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        signal: controller.signal,
         body: JSON.stringify({
           applicantCategory,
           requestWorkType,
           poaSelection,
-          consumerReference,
           files: combinedFiles,
         }),
       });
 
       const contentType = response.headers.get('content-type') || '';
+      const isStream = contentType.includes('text/event-stream');
       const isJson = contentType.includes('application/json');
-      const data = isJson ? await response.json().catch(() => ({})) : {};
 
       if (!response.ok) {
+        const data = isJson ? await response.json().catch(() => ({})) : {};
         if (data?.error) {
           throw new Error(data.error);
         }
@@ -461,7 +497,70 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
         throw new Error('ไม่สามารถดำเนินการตรวจสอบเอกสารได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง');
       }
 
-      if (!isJson) {
+      let data: { report?: PreScreenReport; checkedAt?: string } | null = null;
+
+      if (isStream && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        const processBlock = (rawBlock: string) => {
+          const lines = rawBlock.split('\n');
+          let eventName = 'message';
+          const dataLines: string[] = [];
+
+          for (const line of lines) {
+            if (line.startsWith(':') || !line.trim()) continue;
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+
+          if (dataLines.length === 0) return;
+          let parsed: Record<string, unknown> = {};
+          try {
+            parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+
+          if (eventName === 'progress') {
+            const stage = parsed.stage as 'uploading' | 'processing' | 'analyzing' | 'generating' | undefined;
+            if (stage) setAnalysisStage(stage);
+            if (typeof parsed.message === 'string') setAnalysisStatusText(parsed.message);
+            if (typeof parsed.outputChars === 'number') setAnalysisOutputChars(parsed.outputChars);
+          } else if (eventName === 'result') {
+            data = {
+              report: parsed.report as PreScreenReport | undefined,
+              checkedAt: typeof parsed.checkedAt === 'string' ? parsed.checkedAt : undefined,
+            };
+          } else if (eventName === 'error') {
+            throw new Error(
+              typeof parsed.error === 'string'
+                ? parsed.error
+                : 'ไม่สามารถดำเนินการตรวจสอบเอกสารได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง'
+            );
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const blocks = buffer.split('\n\n');
+          buffer = blocks.pop() || '';
+          for (const block of blocks) {
+            processBlock(block);
+          }
+        }
+        if (buffer.trim()) {
+          processBlock(buffer);
+        }
+      } else if (isJson) {
+        data = await response.json().catch(() => null);
+      } else {
         throw new Error(
           'หน้าเว็บนี้ยังไม่ได้เชื่อมต่อบริการตรวจสอบเอกสารหลังบ้าน (/api/prescreen) กรุณาเปิดใช้งานผ่านลิงก์ระบบหลักที่รองรับเซิร์ฟเวอร์เต็มรูปแบบ'
         );
@@ -490,7 +589,6 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
         attachmentFileNames: attachmentFiles.map((f) => f.name),
         applicantCategory,
         requestWorkType,
-        linkedAccountNumber: linkedConsumer?.accountNumber,
         report: nextReport,
       };
       setHistory((prev) => [historyEntry, ...prev.slice(0, 9)]);
@@ -501,6 +599,10 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
         nextReport.section1_status.status === 'ผ่านเบื้องต้น' ? 'success' : 'warning'
       );
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setErrorMessage('ยกเลิกการตรวจสอบเอกสารแล้ว');
+        return;
+      }
       const msg =
         err instanceof TypeError
           ? 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ อาจเกิดจากขนาดไฟล์รวมใหญ่เกินไปหรืออินเทอร์เน็ตขาดหาย กรุณาลดขนาดไฟล์แล้วลองใหม่อีกครั้ง'
@@ -510,8 +612,15 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
       setErrorMessage(msg);
       onNotify?.('ไม่สามารถตรวจสอบเอกสารได้', msg, 'alert');
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setIsAnalyzing(false);
     }
+  };
+
+  const handleCancelAnalysis = () => {
+    abortControllerRef.current?.abort();
   };
 
   const handleCopy = async (kind: 'all' | 'feedback') => {
@@ -593,12 +702,126 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
   const missingMatrixCount = matrixItems.filter((m) => m.status === 'ไม่พบในเอกสาร / อ่านไม่ชัดเจน').length;
   const matchCount = matrixItems.filter((m) => m.status === 'ตรงกัน').length;
 
+  const mismatchItems = matrixItems.filter((m) => m.status === 'ไม่ตรงกัน / ต้องตรวจซ้ำ');
+  const missingMatrixItems = matrixItems.filter((m) => m.status === 'ไม่พบในเอกสาร / อ่านไม่ชัดเจน');
+  const matchedMatrixItems = matrixItems.filter((m) => m.status === 'ตรงกัน');
+
   const filteredMatrixItems = matrixItems.filter((item) => {
     if (matrixFilter === 'mismatch') return item.status === 'ไม่ตรงกัน / ต้องตรวจซ้ำ';
     if (matrixFilter === 'missing') return item.status === 'ไม่พบในเอกสาร / อ่านไม่ชัดเจน';
     if (matrixFilter === 'match') return item.status === 'ตรงกัน';
     return true;
   });
+
+  // จุดไฮไลต์ขีดเส้นใต้สีแดง (ผิด) และสีเหลือง (ไม่ชัด/ไม่พบ) พร้อมเหตุผล สำหรับแสดงตรงในไฟล์จริง
+  const { contractAnnotations, attachmentAnnotations } = useMemo(() => {
+    const cList: PdfAnnotationItem[] = [];
+    const aList: PdfAnnotationItem[] = [];
+    if (!report) {
+      return { contractAnnotations: cList, attachmentAnnotations: aList };
+    }
+
+    // 1. จากผลตรวจรายหน้า (formPageBreakdown) -> ฝั่งสัญญา
+    (report.formPageBreakdown || []).forEach((p, idx) => {
+      if (p.status === 'ครบถ้วนสอดคล้อง') return;
+      const isErr = p.status === 'พบจุดไม่ตรง / ต้องแก้ไข';
+      const pageRange = extractPageRange(p.pageRef);
+      const pageHint = pageRange ? pageRange.start : extractPageNumber(p.pageRef);
+      cList.push({
+        id: `page-${idx}`,
+        severity: isErr ? 'error' : 'warning',
+        title: p.pageRef,
+        searchText: p.errorSpan || (isErr ? undefined : ''),
+        reason:
+          p.detectedCondition ||
+          p.extractedFields ||
+          (isErr ? 'พบจุดไม่ถูกต้องในหน้านี้' : 'ไม่พบข้อมูลหรืออ่านไม่ชัดเจนในหน้านี้'),
+        pageHint,
+        pageRange,
+        sideLabel: 'สัญญา',
+      });
+    });
+
+    // 2. จากจุดเทียบข้ามเอกสาร (crossCheckMatrix)
+    (report.crossCheckMatrix || []).forEach((row, idx) => {
+      if (row.status === 'ตรงกัน') return;
+      const isErr = row.status === 'ไม่ตรงกัน / ต้องตรวจซ้ำ';
+      const pageRange = extractPageRange(row.conditionName);
+      const pageHint = pageRange ? pageRange.start : extractPageNumber(row.conditionName);
+      const reason =
+        row.detectedCondition ||
+        (isErr ? 'ข้อมูลไม่ตรงตามเงื่อนไขหรือเอกสารอ้างอิง' : 'ไม่พบข้อมูลหรืออ่านไม่ชัดเจนในเอกสาร');
+
+      if (!isErr) {
+        // ไม่ชัด/ไม่พบ -> เหลืองทั้งฝั่งที่เกี่ยวข้อง
+        cList.push({
+          id: `mx-c-warn-${idx}`,
+          severity: 'warning',
+          title: row.conditionName,
+          searchText: row.contractErrorSpan || undefined,
+          reason,
+          pageHint,
+          pageRange,
+          sideLabel: 'สัญญา',
+        });
+        aList.push({
+          id: `mx-a-warn-${idx}`,
+          severity: 'warning',
+          title: row.conditionName,
+          searchText: row.attachmentErrorSpan || undefined,
+          reason,
+          sideLabel: 'เอกสารแนบ',
+        });
+        return;
+      }
+
+      // ผิด / ไม่ตรงกัน -> แดงเฉพาะฝั่งที่มีปัญหา (หรือทั้งสองฝั่ง)
+      const inContract =
+        row.errorSide === 'contract' || row.errorSide === 'both' || row.errorSide === 'none';
+      const inAttachment = row.errorSide === 'attachment' || row.errorSide === 'both';
+
+      if (inContract) {
+        cList.push({
+          id: `mx-c-err-${idx}`,
+          severity: 'error',
+          title: row.conditionName,
+          searchText: row.contractErrorSpan || row.contractValue,
+          reason,
+          pageHint,
+          pageRange,
+          sideLabel: 'สัญญา',
+        });
+      }
+      if (inAttachment) {
+        aList.push({
+          id: `mx-a-err-${idx}`,
+          severity: 'error',
+          title: row.conditionName,
+          searchText: row.attachmentErrorSpan || row.attachmentValue,
+          reason,
+          sideLabel: 'เอกสารแนบ',
+        });
+      }
+    });
+
+    // 3. จากผลตรวจอากรแสตมป์ -> ฝั่งเอกสารแนบ (POA)
+    if (report.stampDutyCheck && report.stampDutyCheck.status !== 'สอดคล้องเบื้องต้น') {
+      const isErr = report.stampDutyCheck.status === 'ต้องตรวจซ้ำ';
+      aList.push({
+        id: 'stamp-duty',
+        severity: isErr ? 'error' : 'warning',
+        title: 'อากรแสตมป์ในหนังสือมอบอำนาจ (POA)',
+        searchText: report.stampDutyCheck.detectedErrorSpan || report.stampDutyCheck.detectedStampInfo,
+        reason:
+          report.stampDutyCheck.detectedCondition ||
+          report.stampDutyCheck.requiredAmountNote ||
+          'กรุณาตรวจสอบดวงอากรแสตมป์จากต้นฉบับ',
+        sideLabel: 'หนังสือมอบอำนาจ',
+      });
+    }
+
+    return { contractAnnotations: cList, attachmentAnnotations: aList };
+  }, [report]);
 
   return (
     <div className="space-y-5">
@@ -694,8 +917,8 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
                 className="w-full px-3.5 py-2.5 text-xs sm:text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-purple-500"
               >
                 <option value="new_contract">ขอใช้ไฟฟ้ารายใหม่ / สัญญาหลัก</option>
-                <option value="increase_transformer">ขอเพิ่มขนาดหม้อแปลง (ตรวจสัญญาเก่า)</option>
-                <option value="transfer_name">โอนเปลี่ยนชื่อ (ตรวจสัญญาเก่า / ม.805)</option>
+                <option value="increase_transformer">ขอเพิ่มขนาดหม้อแปลง</option>
+                <option value="transfer_name">โอนเปลี่ยนชื่อ</option>
                 <option value="amendment">แก้ไข / บันทึกแนบท้ายสัญญา</option>
               </select>
             </div>
@@ -715,200 +938,6 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
               </select>
             </div>
           </div>
-
-          <div ref={oldContractPickerRef}>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              เทียบสัญญาซื้อขายไฟฟ้าฉบับเก่า (ไม่บังคับ)
-            </label>
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={oldContractQuery}
-                onFocus={() => setIsOldContractDropdownOpen(true)}
-                onChange={(e) => {
-                  setOldContractQuery(e.target.value);
-                  setIsOldContractDropdownOpen(true);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    setIsOldContractDropdownOpen(false);
-                  }
-                }}
-                placeholder={
-                  linkedConsumer
-                    ? 'พิมพ์เพื่อค้นหาและเปลี่ยนสัญญาฉบับเก่า...'
-                    : 'พิมพ์ค้นหาชื่อผู้ใช้ไฟฟ้า, หมายเลข CA, เลขที่สัญญา หรือสถานที่...'
-                }
-                className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-purple-500"
-              />
-              {oldContractQuery && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOldContractQuery('');
-                    setIsOldContractDropdownOpen(true);
-                  }}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-0.5"
-                  title="ล้างคำค้นหา"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-
-              {isOldContractDropdownOpen && (
-                <div className="absolute z-30 left-0 right-0 mt-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg overflow-hidden">
-                  <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-                    <span>
-                      พบ {filteredOldConsumers.length.toLocaleString('th-TH')} รายการ จากทั้งหมด{' '}
-                      {consumers.length.toLocaleString('th-TH')} สัญญา
-                    </span>
-                    {linkedConsumer && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setLinkedConsumerId('');
-                          setOldContractQuery('');
-                          setIsOldContractDropdownOpen(false);
-                        }}
-                        className="text-rose-600 dark:text-rose-400 font-semibold hover:underline cursor-pointer"
-                      >
-                        ไม่เทียบสัญญาเก่า
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredOldConsumers.length === 0 ? (
-                      <div className="px-4 py-5 text-center text-xs text-slate-400">
-                        ไม่พบสัญญาที่ตรงกับ "{oldContractQuery}" ลองค้นหาด้วยชื่อ, CA หรือเลขที่สัญญา
-                      </div>
-                    ) : (
-                      <>
-                        {filteredOldConsumers.slice(0, 30).map((c) => {
-                          const oldContractNo = c.contractDetails?.contractNumber;
-                          const isSelected = c.id === linkedConsumerId;
-                          return (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onClick={() => {
-                                setLinkedConsumerId(c.id);
-                                setOldContractQuery('');
-                                setIsOldContractDropdownOpen(false);
-                              }}
-                              className={`w-full text-left px-3.5 py-2.5 transition-colors cursor-pointer space-y-0.5 text-xs ${
-                                isSelected
-                                  ? 'bg-purple-50 dark:bg-purple-950/50'
-                                  : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-bold text-slate-900 dark:text-white truncate">
-                                  {c.consumerName || c.location}
-                                </span>
-                                {oldContractNo && (
-                                  <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-purple-100/80 dark:bg-purple-950/70 text-purple-800 dark:text-purple-300 shrink-0">
-                                    {oldContractNo}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                                <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                                  CA {c.accountNumber}
-                                </span>
-                                <span>·</span>
-                                <span>{c.transformerSize}</span>
-                                <span>·</span>
-                                <span className="truncate">{c.utility}</span>
-                              </div>
-                            </button>
-                          );
-                        })}
-                        {filteredOldConsumers.length > 30 && (
-                          <div className="px-3.5 py-2 text-center text-[11px] text-slate-400 bg-slate-50/70 dark:bg-slate-800/40">
-                            แสดง 30 รายการแรก · พิมพ์ชื่อ, CA หรือเลขที่สัญญาเพิ่มเติมเพื่อกรองให้แคบลง
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-            <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1.5">
-              ค้นหาจากชื่อผู้ใช้ไฟฟ้า หมายเลข CA เลขที่สัญญา หรือสถานที่ เพื่อดึงข้อมูลสัญญาฉบับเดิมมาเปรียบเทียบเพิ่มเติม
-            </p>
-          </div>
-
-          {linkedConsumer && (
-            <div className="p-4 rounded-xl bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200/80 dark:border-purple-800/70 text-xs text-purple-950 dark:text-purple-200 space-y-2.5">
-              <div className="flex items-center justify-between gap-2 border-b border-purple-200/70 dark:border-purple-800/60 pb-2">
-                <div className="font-bold flex items-center gap-1.5 min-w-0">
-                  <Building2 className="w-4 h-4 text-purple-700 dark:text-purple-400 shrink-0" />
-                  <span className="truncate">สัญญาฉบับเก่าที่เลือกเปรียบเทียบ</span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {linkedConsumer.contractDetails?.contractNumber && (
-                    <span className="font-mono text-[11px] font-bold bg-white dark:bg-slate-900 text-purple-800 dark:text-purple-300 px-2 py-0.5 rounded border border-purple-200 dark:border-purple-700">
-                      {linkedConsumer.contractDetails.contractNumber}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLinkedConsumerId('');
-                      setOldContractQuery('');
-                    }}
-                    className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[11px] font-semibold text-rose-700 dark:text-rose-300 bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
-                    title="ยกเลิกการเทียบสัญญาฉบับเก่า"
-                  >
-                    <X className="w-3 h-3" />
-                    <span>ยกเลิก</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
-                <div>
-                  <span className="text-purple-700/80 dark:text-purple-400">ผู้ใช้ไฟฟ้าเดิม: </span>
-                  <span className="font-semibold">{linkedConsumer.consumerName || linkedConsumer.location}</span>
-                </div>
-                <div className="font-mono tabular-nums">
-                  <span className="text-purple-700/80 dark:text-purple-400 font-sans">CA / วันที่ลงนามเดิม: </span>
-                  <span className="font-semibold">
-                    {linkedConsumer.accountNumber} · {linkedConsumer.contractDetails?.contractDate || '-'}
-                  </span>
-                </div>
-                <div className="font-mono tabular-nums">
-                  <span className="text-purple-700/80 dark:text-purple-400 font-sans">แรงดัน / หม้อแปลงเดิม: </span>
-                  <span className="font-semibold">
-                    {linkedConsumer.voltageLevel} · {linkedConsumer.transformerSize}
-                  </span>
-                </div>
-                <div className="font-mono tabular-nums">
-                  <span className="text-purple-700/80 dark:text-purple-400 font-sans">ค้ำประกัน / อำนาจเดิม: </span>
-                  <span className="font-semibold">
-                    {linkedConsumer.contractDetails?.securityDeposit
-                      ? `${linkedConsumer.contractDetails.securityDeposit.toLocaleString('th-TH')} บาท`
-                      : '-'}{' '}
-                    · {linkedConsumer.signingAuthority || 'ผจก.'}
-                  </span>
-                </div>
-              </div>
-
-              {linkedConsumer.contractDetails?.files && linkedConsumer.contractDetails.files.length > 0 && (
-                <div className="text-[11px] text-purple-800 dark:text-purple-300 pt-1.5 border-t border-purple-200/60 dark:border-purple-800/50">
-                  <span className="font-semibold">ไฟล์สัญญาเดิมในระบบ: </span>
-                  <span>
-                    {linkedConsumer.contractDetails.files
-                      .map((f) => `${f.fileCategory} (${f.fileName})`)
-                      .join(', ')}
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
         </section>
 
         {/* STEP 2: แนบไฟล์สัญญาที่รอลงนาม (กลุ่ม A) และเอกสารแนบประกอบ (กลุ่ม B) — Full Width Side-by-Side */}
@@ -1050,7 +1079,7 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
                       กลุ่ม B · ไฟล์เอกสารแนบประกอบสัญญา
                     </h3>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      หนังสือรับรอง บัตร ปชช. ทะเบียนบ้าน POA หลักประกัน ประกาศละเมิดฯ สัญญาเก่า
+                      หนังสือรับรอง บัตร ปชช. ทะเบียนบ้าน POA หลักประกัน ประกาศละเมิดฯ
                     </p>
                   </div>
                 </div>
@@ -1162,20 +1191,27 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
 
           <div className="pt-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {totalUploadedCount === 0
+              {readingGroup
+                ? `กำลังโหลดไฟล์เข้าสู่กลุ่ม ${readingGroup === 'contract' ? 'A' : 'B'}...`
+                : totalUploadedCount === 0
                 ? 'แนบไฟล์สัญญา (กลุ่ม A) และเอกสารประกอบ (กลุ่ม B) อย่างน้อย 1 ไฟล์เพื่อเริ่มตรวจสอบ'
                 : `พร้อมตรวจสอบทั้งหมด ${totalUploadedCount} ไฟล์ (สัญญา ${contractFiles.length} ไฟล์ · เอกสารแนบ ${attachmentFiles.length} ไฟล์ · รวม ${formatBytes(totalUploadedBytes)})`}
             </p>
             <button
               type="button"
               onClick={handleRunPreScreen}
-              disabled={isAnalyzing || totalUploadedCount === 0}
+              disabled={isAnalyzing || readingGroup !== null || totalUploadedCount === 0}
               className="w-full sm:w-auto sm:min-w-[340px] py-3.5 px-6 rounded-xl font-bold text-sm text-white bg-gradient-to-r from-[#702d8a] to-purple-700 hover:from-purple-800 hover:to-purple-900 disabled:from-slate-300 disabled:to-slate-400 dark:disabled:from-slate-700 dark:disabled:to-slate-700 shadow-sm hover:shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
             >
               {isAnalyzing ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>กำลังตรวจเทียบไฟล์สัญญาและเอกสารแนบทุกเงื่อนไข...</span>
+                  <span>กำลังตรวจสอบ... ({elapsedSeconds} วินาที)</span>
+                </>
+              ) : readingGroup ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>กำลังโหลดไฟล์...</span>
                 </>
               ) : (
                 <>
@@ -1190,34 +1226,66 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
         {/* REPORT SECTION (Full Width — appears when analyzing or report is ready) */}
         <div ref={reportSectionRef} className="scroll-mt-4">
           {isAnalyzing ? (
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-purple-200 dark:border-slate-800 shadow-xs p-10 text-center space-y-5">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-purple-200 dark:border-slate-800 shadow-xs p-8 sm:p-10 text-center space-y-5">
               <div className="w-14 h-14 rounded-2xl bg-purple-100 dark:bg-purple-950/60 text-[#702d8a] dark:text-purple-300 flex items-center justify-center mx-auto">
                 <Loader2 className="w-7 h-7 animate-spin" />
               </div>
               <div className="space-y-1.5">
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  กำลังตรวจเทียบทุกเงื่อนไขจากไฟล์เอกสารจริง...
+                  {analysisStatusText || 'กำลังตรวจเทียบทุกเงื่อนไขจากไฟล์เอกสารจริง...'}
                 </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-lg mx-auto">
-                  ตรวจสอบความสอดคล้องชื่อคู่สัญญา เลขทะเบียน บ้านเลขที่ข้อ 1.1 จุดบังคับ 5 จุด ลายเซ็นเกณฑ์ 80% วงเงินค้ำประกัน การขีดฆ่า ประกาศละเมิดฯ ม.805 อากรแสตมป์ (10/30 บาท) และกรอบอำนาจลงนาม กฟภ.
+                <p className="text-xs font-mono text-purple-700 dark:text-purple-300 tabular-nums">
+                  เวลาที่ใช้: {elapsedSeconds} วินาที
+                  {analysisOutputChars > 0
+                    ? ` · สร้างรายงานแล้ว ${analysisOutputChars.toLocaleString('th-TH')} ตัวอักษร`
+                    : ` · ขนาดไฟล์รวม ${formatBytes(totalUploadedBytes)}`}
                 </p>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 max-w-3xl mx-auto text-[11px] pt-2">
-                {[
-                  '1. เอกสารครบถ้วน',
-                  '2. จุดบังคับ 5 จุด',
-                  '3. ลายเซ็น ≥80%',
-                  '4. ค้ำประกัน/ขีดฆ่า',
-                  '5. POA & อำนาจ กฟภ.',
-                  '6. อากรแสตมป์',
-                ].map((step) => (
+
+              {/* Real-stage Progress Bar */}
+              <div className="max-w-xl mx-auto space-y-2">
+                <div className="h-2 w-full rounded-full bg-purple-100 dark:bg-slate-800 overflow-hidden">
                   <div
-                    key={step}
-                    className="px-2.5 py-2 rounded-lg bg-purple-50 dark:bg-slate-800 text-purple-800 dark:text-purple-300 font-semibold border border-purple-100 dark:border-slate-700 animate-pulse"
-                  >
-                    {step}
-                  </div>
-                ))}
+                    className="h-full rounded-full bg-gradient-to-r from-[#702d8a] to-purple-500 transition-all duration-500"
+                    style={{
+                      width:
+                        analysisStage === 'sending'
+                          ? '15%'
+                          : analysisStage === 'uploading'
+                          ? '35%'
+                          : analysisStage === 'processing'
+                          ? '52%'
+                          : analysisStage === 'analyzing'
+                          ? '72%'
+                          : '92%',
+                    }}
+                  />
+                </div>
+                <div className="grid grid-cols-4 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                  <span className={analysisStage === 'sending' ? 'text-[#702d8a] dark:text-purple-300' : ''}>
+                    1. ส่งไฟล์
+                  </span>
+                  <span className={analysisStage === 'uploading' || analysisStage === 'processing' ? 'text-[#702d8a] dark:text-purple-300' : ''}>
+                    2. เตรียมหน้า PDF
+                  </span>
+                  <span className={analysisStage === 'analyzing' ? 'text-[#702d8a] dark:text-purple-300' : ''}>
+                    3. ตรวจเทียบเงื่อนไข
+                  </span>
+                  <span className={analysisStage === 'generating' ? 'text-[#702d8a] dark:text-purple-300' : ''}>
+                    4. สรุปรายงาน
+                  </span>
+                </div>
+              </div>
+
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={handleCancelAnalysis}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-950/50 dark:hover:text-rose-300 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>ยกเลิกการตรวจสอบ</span>
+                </button>
               </div>
             </div>
           ) : report ? (
@@ -1235,7 +1303,18 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 flex-wrap">
-                  <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5 text-xs">
+                  <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5 text-xs flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setReportViewMode('visual')}
+                      className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                        reportViewMode === 'visual'
+                          ? 'bg-[#702d8a] text-white shadow-2xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      สรุปอ่านง่าย
+                    </button>
                     <button
                       type="button"
                       onClick={() => setReportViewMode('cards')}
@@ -1245,18 +1324,7 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
                           : 'text-slate-500 dark:text-slate-400'
                       }`}
                     >
-                      มุมมองแบบการ์ด
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setReportViewMode('text')}
-                      className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                        reportViewMode === 'text'
-                          ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-2xs'
-                          : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      ข้อความ 5 ส่วน
+                      รายละเอียดครบ 5 ส่วน
                     </button>
                   </div>
 
@@ -1280,11 +1348,360 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
                 </div>
               </div>
 
-              {reportViewMode === 'text' ? (
-                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs p-5">
-                  <pre className="whitespace-pre-wrap font-sans text-xs sm:text-sm text-slate-800 dark:text-slate-100 leading-relaxed">
-                    {formatPreScreenReportAsText(report)}
-                  </pre>
+              {reportViewMode === 'visual' ? (
+                <div className="space-y-4">
+                  {/* 1. หน้าสัญญาที่ตรวจสอบ (คลิกแต่ละหน้าเพื่อดูจุดผิดและเปิดไฟล์จริง) */}
+                  <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs p-5 space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <Layers className="w-4 h-4 text-[#702d8a] dark:text-purple-400 shrink-0" />
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                            หน้าสัญญาที่ตรวจสอบ (คลิกแต่ละหน้าเพื่อดูจุดผิดและเปิดไฟล์จริง)
+                          </h3>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span className="inline-flex items-center gap-1">
+                            <span className="w-3 h-0.5 bg-rose-600 rounded-full" />
+                            <span>ขีดเส้นใต้สีแดง = ผิด / ไม่ตรง (พร้อมเหตุผลในไฟล์)</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="w-3 h-0.5 bg-amber-500 rounded-full" />
+                            <span>ขีดเส้นใต้สีเหลือง = ไม่ชัด / ไม่พบ (พร้อมเหตุผลในไฟล์)</span>
+                          </span>
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {contractFiles.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => openFilePreview(contractFiles[0], 1)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-[#702d8a] text-white hover:bg-purple-800 cursor-pointer whitespace-nowrap shadow-2xs"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>เปิดไฟล์สัญญาจริง ({contractAnnotations.length} จุดตรวจ)</span>
+                          </button>
+                        )}
+                        {attachmentFiles.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => openFilePreview(attachmentFiles[0], 1)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 dark:hover:bg-sky-900/60 cursor-pointer whitespace-nowrap"
+                          >
+                            <Paperclip className="w-3.5 h-3.5" />
+                            <span>เปิดเอกสารแนบ ({attachmentAnnotations.length} จุดตรวจ)</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Mini Document Sheet Grid */}
+                    {report.formPageBreakdown && report.formPageBreakdown.length > 0 ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                        {report.formPageBreakdown.map((page, idx) => {
+                          const isPageErr = page.status === 'พบจุดไม่ตรง / ต้องแก้ไข';
+                          const isPageMissing = page.status === 'ไม่พบในเอกสาร / อ่านไม่ชัดเจน';
+                          const isSelected = expandedPageIndex === idx;
+                          const pageNum = extractPageNumber(page.pageRef);
+
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => setExpandedPageIndex(isSelected ? null : idx)}
+                              className={`text-left rounded-xl border-2 p-3 transition-all cursor-pointer flex flex-col justify-between min-h-[120px] ${
+                                isSelected
+                                  ? 'ring-2 ring-[#702d8a] ring-offset-1 dark:ring-offset-slate-900'
+                                  : ''
+                              } ${
+                                isPageErr
+                                  ? 'bg-rose-50/85 dark:bg-rose-950/25 border-rose-300 dark:border-rose-800 hover:border-rose-500'
+                                  : isPageMissing
+                                  ? 'bg-amber-50/85 dark:bg-amber-950/25 border-amber-300 dark:border-amber-800 hover:border-amber-500'
+                                  : 'bg-emerald-50/55 dark:bg-emerald-950/15 border-emerald-200 dark:border-emerald-900/70 hover:border-emerald-400'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2 w-full">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
+                                    isPageErr
+                                      ? 'bg-rose-600 text-white'
+                                      : isPageMissing
+                                      ? 'bg-amber-500 text-white'
+                                      : 'bg-emerald-600 text-white'
+                                  }`}
+                                >
+                                  {pageNum ? `หน้า ${pageNum}` : `ส่วน ${idx + 1}`}
+                                </span>
+                                {isPageErr ? (
+                                  <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
+                                ) : isPageMissing ? (
+                                  <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                ) : (
+                                  <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                )}
+                              </div>
+
+                              <div className="my-2 space-y-1 opacity-55">
+                                <div className="h-1 w-4/5 rounded-full bg-slate-400 dark:bg-slate-500" />
+                                <div
+                                  className={`h-1 w-3/5 rounded-full ${
+                                    isPageErr
+                                      ? 'bg-rose-500'
+                                      : isPageMissing
+                                      ? 'bg-amber-500'
+                                      : 'bg-slate-300 dark:bg-slate-600'
+                                  }`}
+                                />
+                                <div className="h-1 w-2/3 rounded-full bg-slate-300 dark:bg-slate-600" />
+                              </div>
+
+                              <div className="space-y-0.5">
+                                <div className="text-[11px] font-bold text-slate-900 dark:text-white leading-tight line-clamp-2">
+                                  {page.pageRef}
+                                </div>
+                                <div
+                                  className={`text-[10px] font-semibold ${
+                                    isPageErr
+                                      ? 'text-rose-700 dark:text-rose-300'
+                                      : isPageMissing
+                                      ? 'text-amber-800 dark:text-amber-300'
+                                      : 'text-emerald-700 dark:text-emerald-300'
+                                  }`}
+                                >
+                                  {isPageErr
+                                    ? '✗ ผิด / ต้องแก้ไข'
+                                    : isPageMissing
+                                    ? '! ไม่ชัด / ไม่พบ'
+                                    : '✓ ครบถ้วนถูกต้อง'}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        ไม่พบข้อมูลแบ่งรายหน้า สามารถกดปุ่ม “เปิดไฟล์สัญญาจริง” ด้านบนเพื่อตรวจดูเอกสารพร้อมจุดไฮไลต์ได้ทันที
+                      </p>
+                    )}
+
+                    {/* Expanded Selected Page Detail Panel */}
+                    {expandedPageIndex !== null && report.formPageBreakdown[expandedPageIndex] && (() => {
+                      const page = report.formPageBreakdown[expandedPageIndex];
+                      const isPageErr = page.status === 'พบจุดไม่ตรง / ต้องแก้ไข';
+                      const isPageMissing = page.status === 'ไม่พบในเอกสาร / อ่านไม่ชัดเจน';
+                      const pageNum = extractPageNumber(page.pageRef);
+
+                      return (
+                        <div
+                          className={`rounded-xl border-2 p-4 text-xs space-y-2.5 ${
+                            isPageErr
+                              ? 'bg-rose-50/60 dark:bg-rose-950/25 border-rose-300 dark:border-rose-800'
+                              : isPageMissing
+                              ? 'bg-amber-50/60 dark:bg-amber-950/25 border-amber-300 dark:border-amber-800'
+                              : 'bg-emerald-50/40 dark:bg-emerald-950/15 border-emerald-200 dark:border-emerald-800'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="font-bold text-slate-900 dark:text-white text-sm">
+                              {page.pageRef}
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {contractFiles.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => openFilePreview(contractFiles[0], pageNum)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#702d8a] text-white text-[11px] font-semibold hover:bg-purple-800 cursor-pointer whitespace-nowrap"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>เปิดไฟล์จริง{pageNum ? ` หน้า ${pageNum}` : ''} (ขีดเส้นใต้ในไฟล์)</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setExpandedPageIndex(null)}
+                                className="p-1 rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-700 cursor-pointer"
+                                aria-label="ปิดรายละเอียดหน้านี้"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="leading-relaxed text-slate-800 dark:text-slate-200 bg-white/95 dark:bg-slate-900/85 rounded-lg p-3 border border-slate-200/80 dark:border-slate-700">
+                            <span className="font-bold text-slate-500 dark:text-slate-400 block mb-1 text-[11px]">
+                              ข้อความที่ตรวจพบในหน้านี้:
+                            </span>
+                            {isPageErr ? (
+                              renderUnderlinedErrorText(page.extractedFields, page.errorSpan, true)
+                            ) : isPageMissing ? (
+                              <span className="underline decoration-amber-500 decoration-2 underline-offset-4 bg-amber-100/80 dark:bg-amber-950/60 text-amber-950 dark:text-amber-200 font-semibold px-1 py-0.5 rounded-xs">
+                                {page.extractedFields}
+                              </span>
+                            ) : (
+                              <span>{page.extractedFields}</span>
+                            )}
+                          </div>
+
+                          {page.detectedCondition && (
+                            <div
+                              className={`px-3 py-2 rounded-lg flex items-start gap-2 border ${
+                                isPageErr
+                                  ? 'bg-rose-100/70 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200'
+                                  : isPageMissing
+                                  ? 'bg-amber-100/70 dark:bg-amber-950/50 border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200'
+                                  : 'bg-white/80 dark:bg-slate-900/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              {isPageErr ? (
+                                <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                              ) : isPageMissing ? (
+                                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                              ) : (
+                                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                              )}
+                              <span>
+                                <strong>{isPageErr ? 'ผิดยังไง: ' : isPageMissing ? 'เหตุผล: ' : 'สรุป: '}</strong>
+                                {page.detectedCondition}
+                              </span>
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                            <div className="px-2.5 py-1.5 rounded-lg bg-white/85 dark:bg-slate-900/75 border border-slate-200/70 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                              <strong>คำร้องเลขที่:</strong> {page.requestNumberCheck}
+                            </div>
+                            <div className="px-2.5 py-1.5 rounded-lg bg-white/85 dark:bg-slate-900/75 border border-slate-200/70 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                              <strong>ลายเซ็นกำกับ:</strong> {page.signatureLineCheck}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  {/* 2. รายการที่ตรวจแล้วถูกต้อง / ตรงกัน */}
+                  <div className="bg-white dark:bg-slate-900 rounded-2xl border border-emerald-200/90 dark:border-emerald-900/60 shadow-xs p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2 border-b border-emerald-100 dark:border-emerald-900/50 pb-2.5">
+                      <h3 className="text-sm font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        <span>รายการที่ตรวจแล้วถูกต้อง / ตรงกัน</span>
+                      </h3>
+                      <span className="text-xs font-mono font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                        {matchedMatrixItems.length} รายการ
+                      </span>
+                    </div>
+
+                    {matchedMatrixItems.length === 0 ? (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        ยังไม่มีรายการที่ยืนยันว่าตรงกันครบถ้วน
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {matchedMatrixItems.map((row, idx) => (
+                          <div
+                            key={idx}
+                            className="p-3 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900/60 text-xs space-y-1"
+                          >
+                            <div className="flex items-start gap-2 font-bold text-emerald-900 dark:text-emerald-200">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                              <span>{row.conditionName}</span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 pl-5 leading-snug">
+                              {row.contractValue}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 3. สิ่งที่ต้องแก้ไข / ตรวจซ้ำก่อนลงนาม */}
+                  <div className="bg-white dark:bg-slate-900 rounded-2xl border border-rose-200/90 dark:border-rose-900/60 shadow-xs p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2 border-b border-rose-100 dark:border-rose-900/50 pb-2.5">
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <FileWarning className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                        <span>สิ่งที่ต้องแก้ไข / ตรวจซ้ำก่อนลงนาม</span>
+                      </h3>
+                      <span className="text-xs font-mono font-bold text-rose-700 dark:text-rose-300 tabular-nums">
+                        {report.section4_officerReviewList.length} รายการ
+                      </span>
+                    </div>
+
+                    {report.section4_officerReviewList.length === 0 ? (
+                      <div className="flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-200 bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/70 rounded-xl p-3">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>ไม่พบจุดผิดปกติเพิ่มเติม นอกเหนือจากการตรวจยืนยันเอกสารต้นฉบับจริง</span>
+                      </div>
+                    ) : (
+                      <ol className="space-y-2.5 text-xs">
+                        {report.section4_officerReviewList.map((item, idx) => {
+                          const pageNum = extractPageNumber(item.foundAt);
+                          const isAttachmentRef =
+                            item.foundAt.includes('หนังสือมอบอำนาจ') ||
+                            item.foundAt.includes('POA') ||
+                            item.foundAt.includes('อากรแสตมป์') ||
+                            item.foundAt.includes('เอกสารแนบ') ||
+                            item.foundAt.includes('หนังสือรับรอง');
+                          const targetFile =
+                            isAttachmentRef && attachmentFiles.length > 0
+                              ? attachmentFiles[0]
+                              : contractFiles[0] || attachmentFiles[0];
+
+                          return (
+                            <li
+                              key={idx}
+                              className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 p-3.5 rounded-xl bg-rose-50/35 dark:bg-rose-950/20 border border-rose-200/80 dark:border-rose-900/60"
+                            >
+                              <div className="flex items-start gap-2.5 min-w-0">
+                                <span className="w-6 h-6 rounded-lg bg-rose-600 text-white font-bold text-[11px] flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
+                                  {idx + 1}
+                                </span>
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-bold text-slate-900 dark:text-white">
+                                      {item.issueTitle}
+                                    </span>
+                                    <span
+                                      className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                        item.priority === 'สูง'
+                                          ? 'bg-rose-100 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
+                                          : item.priority === 'กลาง'
+                                          ? 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
+                                          : 'bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-950/60 dark:text-purple-300 dark:border-purple-800'
+                                      }`}
+                                    >
+                                      {item.priority}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    <strong className="text-slate-700 dark:text-slate-300">พบที่:</strong> {item.foundAt}
+                                  </div>
+                                  <div className="text-slate-800 dark:text-slate-200 leading-snug">
+                                    <strong className="text-rose-700 dark:text-rose-400">สิ่งที่ต้องแก้ / ตรวจ:</strong>{' '}
+                                    {item.actionRequired}
+                                  </div>
+                                </div>
+                              </div>
+
+                              {targetFile && (
+                                <button
+                                  type="button"
+                                  onClick={() => openFilePreview(targetFile, pageNum || 1)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-white dark:bg-slate-800 text-[#702d8a] dark:text-purple-300 border border-purple-200 dark:border-purple-800 hover:bg-purple-50 dark:hover:bg-slate-700 cursor-pointer whitespace-nowrap self-start shrink-0"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>เปิดดูในไฟล์{pageNum ? ` หน้า ${pageNum}` : ''}</span>
+                                </button>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <>
@@ -1818,7 +2235,7 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
                       {report.section3_checks.item2_textAndMandatoryFields.otherImportantChecks && (
                         <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
                           <span className="font-bold text-slate-800 dark:text-slate-200 block mb-0.5">
-                            ข้อความสำคัญอื่นๆ (ประกาศละเมิดฯ / ม.805 / เงื่อนไขไม่มีวันหมดอายุ)
+                            ข้อความสำคัญอื่นๆ (ประกาศละเมิดฯ / เงื่อนไขไม่มีวันหมดอายุ)
                           </span>
                           <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
                             {report.section3_checks.item2_textAndMandatoryFields.otherImportantChecks}
@@ -1916,25 +2333,15 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
                     {/* ข้อ 5 */}
                     <div className="p-4 rounded-xl bg-slate-50/80 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700 space-y-2.5 text-xs">
                       <h4 className="font-bold text-slate-900 dark:text-white">
-                        ข้อ 5 · หนังสือมอบอำนาจ (POA) กรอบอำนาจลงนาม และจุดที่ต้องตรวจต้นฉบับ/หน้างานจริง
+                        ข้อ 5 · หนังสือมอบอำนาจ (POA) และจุดที่ต้องตรวจต้นฉบับ/หน้างานจริง
                       </h4>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                        <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                          <span className="font-bold text-slate-800 dark:text-slate-200 block mb-1">
-                            ฝั่งผู้ขอใช้ไฟฟ้า (ขอบเขต POA / ตราประทับ / พยาน)
-                          </span>
-                          <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                            {report.section3_checks.item5_poaAuthorityAndOriginalChecks.applicantPoaDetails}
-                          </p>
-                        </div>
-                        <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                          <span className="font-bold text-slate-800 dark:text-slate-200 block mb-1">
-                            ฝั่ง กฟภ. (เทียบหนังสือมอบอำนาจ กฟภ. เช่น 84/2566)
-                          </span>
-                          <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                            {report.section3_checks.item5_poaAuthorityAndOriginalChecks.peaAuthorityDetails}
-                          </p>
-                        </div>
+                      <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        <span className="font-bold text-slate-800 dark:text-slate-200 block mb-1">
+                          ฝั่งผู้ขอใช้ไฟฟ้า (ขอบเขต POA / ตราประทับ / พยาน)
+                        </span>
+                        <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                          {report.section3_checks.item5_poaAuthorityAndOriginalChecks.applicantPoaDetails}
+                        </p>
                       </div>
                       <div className="p-3 rounded-lg bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800/70">
                         <span className="font-bold text-purple-950 dark:text-purple-200 block mb-1">
@@ -2254,12 +2661,12 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
                   {
                     num: '1',
                     title: 'ความครบถ้วนของเอกสาร:',
-                    desc: 'เช็กเอกสารตามประเภทผู้ขอใช้ (บุคคลธรรมดา นิติบุคคล นิติบุคคลอาคารชุด) กรณีเพิ่มขนาด/โอนเปลี่ยนชื่อ (แนบสัญญาเดิม) และเอกสารมอบอำนาจ',
+                    desc: 'เช็กเอกสารตามประเภทผู้ขอใช้ (บุคคลธรรมดา นิติบุคคล นิติบุคคลอาคารชุด) และเอกสารมอบอำนาจ',
                   },
                   {
                     num: '2',
                     title: 'ข้อความสำคัญและจุดบังคับ:',
-                    desc: 'เช็กความสอดคล้องของข้อมูล จุดบังคับตามแบบสัญญา ข้อความรับทราบประกาศละเมิดฯ และข้อความ ป.พ.พ. มาตรา 805 (กรณีมอบอำนาจให้บุคคลเดียวกัน)',
+                    desc: 'เช็กความสอดคล้องของข้อมูล จุดบังคับตามแบบสัญญา (ข้อยกเว้น: ช่องประเภทอัตราในข้อ 1.1 ใส่ "-" ได้หากประเภทระบุว่า "ไฟสำรอง") และข้อความรับทราบประกาศละเมิดฯ',
                   },
                   {
                     num: '3',
@@ -2268,8 +2675,8 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
                   },
                   {
                     num: '4',
-                    title: 'ลายเซ็น การมอบอำนาจ และกรอบอำนาจ:',
-                    desc: 'เช็กลายเซ็น ชื่อกำกับ ตำแหน่ง พยาน ความสอดคล้องเบื้องต้น (≥ 80%) ขอบเขต POA อากรแสตมป์ (10 หรือ 30 บาท) และกรอบอำนาจลงนามฝั่ง กฟภ.',
+                    title: 'ลายเซ็นและการมอบอำนาจ:',
+                    desc: 'เช็กลายเซ็น ชื่อกำกับ ตำแหน่ง พยาน ความสอดคล้องเบื้องต้น (≥ 80%) ขอบเขต POA และอากรแสตมป์ (10 หรือ 30 บาท)',
                   },
                   {
                     num: '5',
@@ -2389,13 +2796,13 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
               </div>
 
               <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12">
-                {/* Left 8 cols: Official Blank PDF Preview */}
-                <div className="lg:col-span-8 bg-slate-100 dark:bg-slate-950 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 h-full min-h-[340px]">
-                  <iframe
+                {/* Left 8 cols: Official Blank PDF Preview (iframe-safe canvas renderer) */}
+                <div className="lg:col-span-8 bg-slate-100 dark:bg-slate-950 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 h-full min-h-[340px] flex flex-col">
+                  <PdfCanvasViewer
                     key={activeTemplate.id}
-                    src={activeTemplate.pdfPath}
-                    title={activeTemplate.title}
-                    className="w-full h-full border-0"
+                    url={activeTemplate.pdfPath}
+                    initialPage={1}
+                    fileName={`${activeTemplate.shortLabel}.pdf`}
                   />
                 </div>
 
@@ -2419,6 +2826,150 @@ export const ContractPreScreenView: React.FC<ContractPreScreenViewProps> = ({
           </div>
         );
       })()}
+
+      {/* Modal: เปิดดูไฟล์สัญญาหรือเอกสารแนบจริง (In-app PDF/Image Preview) */}
+      {previewFileState && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
+          onClick={closeFilePreview}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl w-full max-w-7xl h-[90vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0 flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-purple-100 dark:bg-purple-950/70 text-[#702d8a] dark:text-purple-300 flex items-center justify-center shrink-0">
+                  {previewFileState.file.mimeType.startsWith('image/') ? (
+                    <ImageIcon className="w-4 h-4" />
+                  ) : (
+                    <FileText className="w-4 h-4" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                    {previewFileState.file.name}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {previewFileState.file.fileGroup === 'contract'
+                      ? 'ไฟล์สัญญาที่รอลงนาม (กลุ่ม A)'
+                      : 'ไฟล์เอกสารแนบประกอบสัญญา (กลุ่ม B)'}
+                    {previewFileState.pageNumber ? ` · เปิดไปยังหน้า ${previewFileState.pageNumber}` : ''}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {contractFiles.length + attachmentFiles.length > 1 && (
+                  <select
+                    value={previewFileState.file.id}
+                    onChange={(e) => {
+                      const found = [...contractFiles, ...attachmentFiles].find(
+                        (f) => f.id === e.target.value
+                      );
+                      if (found) openFilePreview(found, 1);
+                    }}
+                    className="text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 px-2.5 py-1.5 max-w-[230px] truncate"
+                  >
+                    {contractFiles.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        [สัญญา] {f.name}
+                      </option>
+                    ))}
+                    {attachmentFiles.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        [แนบ] {f.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  onClick={closeFilePreview}
+                  className="p-2 rounded-xl text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                  aria-label="ปิดหน้าต่างดูไฟล์"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 bg-slate-100 dark:bg-slate-950 flex flex-col lg:flex-row overflow-hidden">
+              {previewFileState.file.mimeType.startsWith('image/') ? (
+                <>
+                  <div className="flex-1 min-h-0 overflow-auto flex items-center justify-center p-4">
+                    <img
+                      src={previewFileState.url}
+                      alt={previewFileState.file.name}
+                      className="max-w-full max-h-full object-contain rounded-lg shadow-md"
+                    />
+                  </div>
+                  {(() => {
+                    const imgAnns =
+                      previewFileState.file.fileGroup === 'contract'
+                        ? contractAnnotations
+                        : attachmentAnnotations;
+                    if (imgAnns.length === 0) return null;
+                    return (
+                      <div className="w-full lg:w-[350px] border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 overflow-y-auto space-y-2 max-h-[38vh] lg:max-h-none shrink-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white pb-1 border-b border-slate-100 dark:border-slate-800">
+                          จุดที่ตรวจพบในไฟล์ ({imgAnns.length})
+                        </div>
+                        {imgAnns.map((ann, ai) => {
+                          const isErr = ann.severity === 'error';
+                          return (
+                            <div
+                              key={ann.id}
+                              className={`rounded-xl border border-l-4 p-2.5 text-[11px] space-y-1 ${
+                                isErr
+                                  ? 'bg-rose-50/50 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900/70 border-l-rose-600'
+                                  : 'bg-amber-50/50 dark:bg-amber-950/20 border-amber-200 dark:border-amber-900/70 border-l-amber-500'
+                              }`}
+                            >
+                              <div className="font-bold text-slate-900 dark:text-white">
+                                {ai + 1}. {ann.title}
+                              </div>
+                              {ann.searchText && (
+                                <div
+                                  className={`underline decoration-2 underline-offset-2 font-semibold ${
+                                    isErr ? 'decoration-rose-600 text-rose-900 dark:text-rose-200' : 'decoration-amber-500 text-amber-950 dark:text-amber-200'
+                                  }`}
+                                >
+                                  {ann.searchText}
+                                </div>
+                              )}
+                              <div className="text-slate-700 dark:text-slate-300">
+                                <strong>{isErr ? 'ผิดยังไง: ' : 'เหตุผล: '}</strong>
+                                {ann.reason}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                </>
+              ) : previewFileState.file.textContent ? (
+                <pre className="w-full h-full overflow-auto p-5 text-xs text-slate-800 dark:text-slate-100 whitespace-pre-wrap font-sans bg-white dark:bg-slate-900">
+                  {previewFileState.file.textContent}
+                </pre>
+              ) : (
+                <PdfCanvasViewer
+                  key={`${previewFileState.file.id}-${previewFileState.pageNumber || 1}`}
+                  base64Data={previewFileState.file.base64Data}
+                  initialPage={previewFileState.pageNumber || 1}
+                  fileName={previewFileState.file.name}
+                  annotations={
+                    previewFileState.file.fileGroup === 'contract'
+                      ? contractAnnotations
+                      : attachmentAnnotations
+                  }
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
